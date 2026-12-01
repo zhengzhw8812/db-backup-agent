@@ -31,10 +31,14 @@ def _backfill_db_names(db: Session) -> None:
 
 
 def _backfill_record_db_names(db: Session) -> None:
-    """旧备份记录(db_name 为 NULL)回填为其连接的 db_name(旧连接都是单库)。
-    MySQL 全库 / 无 db_name 连接保持 NULL(前端显示「全部」即正确)。"""
+    """旧备份记录(db_name 与 db_names 均为 NULL)回填为其连接的 db_name(旧连接都是单库)。
+    多库备份集(db_names 非空)与 MySQL 全库保持 db_name=NULL。"""
     touched = 0
-    for rec in db.query(BackupRecord).filter(BackupRecord.db_name.is_(None)).all():
+    for rec in (
+        db.query(BackupRecord)
+        .filter(BackupRecord.db_name.is_(None), BackupRecord.db_names.is_(None))
+        .all()
+    ):
         conn = db.get(DbConnection, rec.connection_id)
         if conn and conn.db_name:
             rec.db_name = conn.db_name
@@ -61,10 +65,20 @@ def migrate_schema(db: Session) -> None:
     _ensure_column(db, "notification_config", "serverchan_sendkey_enc", "TEXT")
     _backfill_db_names(db)
     _backfill_record_db_names(db)
+    # 互斥部分唯一索引:根治并发 SELECT→INSERT TOCTOU 竞态
+    for ddl in (
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_backup_running ON backup_records(connection_id) WHERE status = 'running'",
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_restore_running ON restore_records(target_connection_id) WHERE status = 'running'",
+    ):
+        try:
+            db.execute(text(ddl))
+            db.commit()
+        except Exception:
+            db.rollback()
 
 
 def reap_stale_running(db: Session) -> int:
-    """启动时把残留的 running 备份/恢复记录标记为 failed,避免永久占位与幽灵任务。
+    """启动时把残留的 running 备份/恢复/验证记录标记为 failed,避免永久占位与幽灵任务。
 
     正常情况下进程退出前会把终态写回;若崩溃/被杀,这些行会永远停在 running,
     污染 /jobs、dashboard 计数,并挡住互斥锁。启动时一次性清理。"""
@@ -78,6 +92,11 @@ def reap_stale_running(db: Session) -> int:
         rec.status = "failed"
         rec.error = _STALE_MSG
         rec.finished_at = utcnow()
+        count += 1
+    for rec in db.query(BackupRecord).filter(BackupRecord.verify_status == "running").all():
+        rec.verify_status = "failed"
+        rec.verify_error = _STALE_MSG
+        rec.verified_at = utcnow()
         count += 1
     if count:
         db.commit()

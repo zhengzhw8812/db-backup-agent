@@ -3,8 +3,18 @@ import time
 from functools import lru_cache
 
 from minio import Minio
+from minio.error import S3Error
 
 from app.cloud.base import CloudConfig, register_storage
+
+_NON_RETRYABLE_S3_CODES = {
+    "AccessDenied",
+    "InvalidAccessKeyId",
+    "SignatureDoesNotMatch",
+    "NoSuchBucket",
+    "NoSuchKey",
+    "InvalidBucketName",
+}
 
 
 @lru_cache(maxsize=32)
@@ -27,14 +37,22 @@ class S3StorageAdapter:
         return _build_client(cfg.endpoint, cfg.access_key, cfg.secret_key, cfg.secure, cfg.region or "")
 
     def _key(self, cfg: CloudConfig, key: str) -> str:
-        return f"{cfg.prefix}/{key}" if cfg.prefix else key
+        prefix = (cfg.prefix or "").strip("/")
+        clean_key = key.lstrip("/")
+        return f"{prefix}/{clean_key}" if prefix else clean_key
 
     def _with_retry(self, fn, attempts: int = _RETRY_ATTEMPTS):
-        """指数退避重试,吸收云存储偶发 5xx/连接重置。"""
+        """指数退避重试,吸收云存储偶发 5xx/连接重置;明确鉴权/桶不存在等非瞬态错误直接失败。"""
         last = None
         for i in range(attempts):
             try:
                 return fn()
+            except S3Error as exc:
+                if exc.code in _NON_RETRYABLE_S3_CODES:
+                    raise
+                last = exc
+                if i < attempts - 1:
+                    time.sleep(0.5 * (2 ** i))
             except Exception as exc:  # noqa: BLE001
                 last = exc
                 if i < attempts - 1:
@@ -53,7 +71,8 @@ class S3StorageAdapter:
         full = self._key(cfg, prefix)
         objs = self._with_retry(lambda: list(self._client(cfg).list_objects(
             cfg.bucket, prefix=full, recursive=True)))
-        strip = f"{cfg.prefix}/" if cfg.prefix else ""
+        clean_prefix = (cfg.prefix or "").strip("/")
+        strip = f"{clean_prefix}/" if clean_prefix else ""
         return [(o.object_name[len(strip):] if o.object_name.startswith(strip) else o.object_name)
                 for o in objs]
 

@@ -19,6 +19,7 @@ export const listConnections = () => client.get<Connection[]>('/connections')
 export const createConnection = (data: ConnectionPayload) => client.post<Connection>('/connections', data)
 export const updateConnection = (id: number, data: ConnectionPayload) => client.put<Connection>(`/connections/${id}`, data)
 export const deleteConnection = (id: number) => client.delete(`/connections/${id}`)
+export const testConnection = (id: number) => client.post<{ ok: boolean }>(`/connections/${id}/test`)
 
 export type ListDatabasesPayload = {
   type: string

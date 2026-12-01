@@ -1,10 +1,13 @@
 from __future__ import annotations
+import json
+import shutil
+import tarfile
+import tempfile
 from pathlib import Path
 from typing import Callable
 
-import json
-
-from app.adapters.base import ConnectionInfo, register_adapter, run_subprocess
+from app.adapters.base import ConnectionInfo, DEFAULT_TIMEOUT, register_adapter, run_subprocess, run_subprocess_capture
+from app.core.clock import utcnow
 
 
 def _parse_list_output(raw: str) -> list[str]:
@@ -41,8 +44,10 @@ class MongoAdapter:
             cmd += ["--password", info.password]
         return cmd
 
-    def restore_argv(self, info: ConnectionInfo, src_path: str) -> list[str]:
+    def restore_argv(self, info: ConnectionInfo, src_path: str, *, gzip_input: bool = False) -> list[str]:
         cmd = ["mongorestore", f"--archive={src_path}", "--drop"]
+        if gzip_input:
+            cmd.append("--gzip")
         if info.host:
             cmd += ["--host", info.host]
         if info.port:
@@ -60,8 +65,9 @@ class MongoAdapter:
         run_subprocess(self.dump_argv(info, dest_path), is_cancelled=is_cancelled)
 
     def restore(self, info: ConnectionInfo, src_path: str, *,
-                is_cancelled: Callable[[], bool] | None = None) -> None:
-        run_subprocess(self.restore_argv(info, src_path), is_cancelled=is_cancelled)
+                is_cancelled: Callable[[], bool] | None = None,
+                gzip_input: bool = False) -> None:
+        run_subprocess(self.restore_argv(info, src_path, gzip_input=gzip_input), is_cancelled=is_cancelled)
 
     def test(self, info: ConnectionInfo, *, is_cancelled: Callable[[], bool] | None = None) -> None:
         # mongotool 无轻量 ping 命令,mongodump 探测过重;暂不支持自动测试
@@ -84,18 +90,32 @@ class MongoAdapter:
         return _parse_list_output(out)
 
 
-    def dump_set(self, info: ConnectionInfo, db_names: list[str], dest_path: str):
-        """多库备份集:mongodump --archive --gzip --nsList(原生多库单归档)。"""
-        argv = ["mongodump", f"--archive={dest_path}", "--gzip",
-                f"--nsList={','.join(db_names)}"]
-        if info.host:
-            argv += ["--host", info.host]
-        if info.port:
-            argv += ["--port", str(info.port)]
-        if info.username:
-            argv += ["-u", info.username, "-p", info.password or ""]
-        run_subprocess(argv, timeout=None)
-        return Path(dest_path)
+    def dump_set(self, info: ConnectionInfo, db_names: list[str], dest_path: str | Path, *,
+                 is_cancelled: Callable[[], bool] | None = None) -> Path:
+        """多库备份集:逐库 mongodump --db --archive --gzip + manifest.json → tar.gz。"""
+        dest = Path(dest_path)
+        work = Path(tempfile.mkdtemp(prefix="mongoset.", dir=str(dest.parent)))
+        try:
+            for dbn in db_names:
+                per_db = work / f"{dbn}.archive.gz"
+                argv = ["mongodump", f"--db={dbn}", f"--archive={per_db}", "--gzip"]
+                if info.host:
+                    argv += ["--host", info.host]
+                if info.port:
+                    argv += ["--port", str(info.port)]
+                if info.username:
+                    argv += ["--username", info.username]
+                if info.password:
+                    argv += ["--password", info.password]
+                run_subprocess(argv, timeout=DEFAULT_TIMEOUT, is_cancelled=is_cancelled)
+            manifest = {"databases": db_names, "format": "mongo-per-db", "created_at": utcnow().isoformat()}
+            (work / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False))
+            with tarfile.open(dest, "w:gz") as tf:
+                for f in sorted(work.iterdir()):
+                    tf.add(f, arcname=f.name)
+            return dest
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
 
 
 register_adapter(MongoAdapter())

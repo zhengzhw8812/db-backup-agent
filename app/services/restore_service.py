@@ -42,11 +42,6 @@ def run_restore(
         restore_record.started_at = now_fn()
     db.commit()
 
-    # 备份集(多库打包):整集还原走专用管线(partial 语义,单文件校验不适用)
-    if (backup_record.db_names or "").count(",") >= 1 or _is_set_file(backup_record.file_path):
-        return restore_set(db, crypto, target_conn, backup_record,
-                           restore_record_id, backup_dir, reporter)
-
     raw_path = backup_dir / f"restore_{restore_record_id}.sql"
     start = time.monotonic()
 
@@ -58,10 +53,21 @@ def run_restore(
             db.commit()
             db.refresh(restore_record)
             reporter.report("cancelled")
+            log_terminal_state(db, level="warning", source="restore",
+                               message=f"恢复到 {target_conn.name} 已取消")
             return True
         return False
 
     try:
+        source_conn = db.get(DbConnection, backup_record.connection_id)
+        if source_conn is not None and source_conn.type != target_conn.type:
+            raise ValueError(f"备份源({source_conn.type})与目标连接({target_conn.type})类型不匹配")
+
+        # 备份集(多库打包):整集还原走专用管线(在 try/except 内兜底,防异常卡 running)
+        if (backup_record.db_names or "").count(",") >= 1 or _is_set_file(backup_record.file_path):
+            return restore_set(db, crypto, target_conn, backup_record,
+                               restore_record_id, backup_dir, reporter)
+
         if _check_cancel():
             return restore_record
 
@@ -93,7 +99,13 @@ def run_restore(
         # 3. 还原
         reporter.report("restore")
         adapter = get_adapter(target_conn.type)
-        restore_db = backup_record.db_name if backup_record.db_name is not None else target_conn.db_name
+        if target_conn.type == "sqlite":
+            from app.services.connection_service import _validate_sqlite_path
+
+            restore_db = target_conn.db_name
+            _validate_sqlite_path(restore_db)
+        else:
+            restore_db = target_conn.db_name if target_conn.db_name is not None else backup_record.db_name
         adapter.restore(_conn_info(target_conn, crypto, restore_db), str(raw_path), is_cancelled=reporter.is_cancelled)
 
         restore_record.status = "success"

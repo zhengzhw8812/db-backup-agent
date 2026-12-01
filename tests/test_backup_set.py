@@ -76,16 +76,18 @@ def test_pg_dump_set_builds_tar_with_manifest(tmp_path, monkeypatch):
 
 
 def test_mysql_set_argv_has_databases(tmp_path, monkeypatch):
-    """mysql 备份集:--databases 列出全部勾选库。"""
+    """mysql 备份集:--databases 流式导出列出全部勾选库。"""
     import app.adapters.mysql as mymod
     from app.adapters.base import ConnectionInfo
     from app.adapters.mysql import MysqlAdapter
 
     captured = {}
-    def fake_capture(argv, **kw):
+
+    def fake_run(argv, **kw):
         captured["argv"] = argv
-        return "-- dump"
-    monkeypatch.setattr(mymod, "run_subprocess_capture", fake_capture)
+        kw["stdout"].write(b"-- dump")
+
+    monkeypatch.setattr(mymod, "run_subprocess", fake_run)
 
     a = MysqlAdapter()
     info = ConnectionInfo(type="mysql", host="h", username="u", password="p")
@@ -97,20 +99,40 @@ def test_mysql_set_argv_has_databases(tmp_path, monkeypatch):
     assert "--all-databases" not in joined
 
 
-def test_mongo_set_argv_has_nslist(tmp_path, monkeypatch):
+def test_mongo_set_dumps_per_db_tar_bundle(tmp_path, monkeypatch):
+    """mongo 备份集:逐库 mongodump --db --archive --gzip + manifest.json → tar.gz。"""
     import app.adapters.mongodb as momod
     from app.adapters.base import ConnectionInfo
     from app.adapters.mongodb import MongoAdapter
 
-    captured = {}
-    monkeypatch.setattr(momod, "run_subprocess", lambda argv, **kw: captured.update(argv=argv))
+    calls = []
+
+    def fake_run(argv, **kw):
+        calls.append(list(argv))
+        for arg in argv:
+            if arg.startswith("--archive="):
+                arc = arg.split("=", 1)[1]
+                with gzip.open(arc, "wb") as gf:
+                    gf.write(b"bson-archive")
+
+    monkeypatch.setattr(momod, "run_subprocess", fake_run)
     a = MongoAdapter()
-    out = a.dump_set(ConnectionInfo(type="mongo", host="h", username="u", password="p"),
-                     ["app", "logs"], tmp_path / "out.archive.gz")
-    joined = " ".join(captured["argv"])
-    assert "--nsList=app,logs" in joined
-    assert "--gzip" in joined and "--archive" in joined
+    out = a.dump_set(
+        ConnectionInfo(type="mongo", host="h", username="u", password="p"),
+        ["app", "logs"],
+        tmp_path / "out.archive.gz",
+    )
     assert out.name.endswith(".archive.gz")
+    assert len(calls) == 2
+    assert any("--db=app" in c for c in calls)
+    assert any("--db=logs" in c for c in calls)
+    assert all("--gzip" in c for c in calls)
+    with tarfile.open(out, "r:gz") as tf:
+        names = tf.getnames()
+        assert "manifest.json" in names
+        assert "app.archive.gz" in names and "logs.archive.gz" in names
+        manifest = json.load(tf.extractfile("manifest.json"))
+    assert manifest["databases"] == ["app", "logs"]
 
 
 def test_restore_set_pg_creates_db_and_restores_in_order(tmp_path, monkeypatch):
@@ -202,27 +224,22 @@ def test_restore_set_partial_status(tmp_path, monkeypatch):
 
 
 def test_dump_set_dispatch_mysql_uses_final_name(tmp_path, monkeypatch):
-    """回归(v3.4.0):分发器给 dump_set_mysql 传 final_name 会 TypeError(签名漏改);
-    且 mysql 集文件名必须用 final_name(唯一命名),不能硬编码 set.sql.gz。"""
+    """回归(v3.4.0):分发器给 dump_set_mysql 传 final_name,流式导出并使用唯一命名。"""
     import gzip
 
+    import app.adapters.mysql as mymod
     import app.services.backup_set as bs
     from app.adapters.base import ConnectionInfo
+    from app.adapters.mysql import MysqlAdapter
 
     captured = {}
 
-    class FakeMysqlAdapter:
-        def _write_defaults(self, info):
-            p = tmp_path / "defaults.cnf"
-            p.write_text("[client]\nuser=u\n")
-            return str(p)
-
-    def fake_capture(argv, timeout=None):
+    def fake_run(argv, **kw):
         captured["argv"] = argv
-        return "-- dump"
+        kw["stdout"].write(b"-- dump")
 
-    monkeypatch.setattr(bs, "get_adapter", lambda t: FakeMysqlAdapter())
-    monkeypatch.setattr(bs, "run_subprocess_capture", fake_capture)
+    monkeypatch.setattr(mymod, "run_subprocess", fake_run)
+    monkeypatch.setattr(bs, "get_adapter", lambda t: MysqlAdapter())
 
     set_dir = tmp_path / "set"
     set_dir.mkdir()

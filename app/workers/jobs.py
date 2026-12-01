@@ -35,6 +35,34 @@ def _run_backup_sync(ctx, connection_id: int, record_ids: list[int]) -> dict:
                 notify_backup_result(db, crypto, conn, rec)
             except Exception:
                 pass  # 通知失败不影响备份结果
+            if rec.status == "success":
+                try:
+                    sync_res = run_sync(db, crypto, rec, ctx["backup_dir"])
+                    if sync_res["synced"] or sync_res["errors"]:
+                        lvl = (
+                            "error"
+                            if sync_res["errors"] and not sync_res["synced"]
+                            else ("warning" if sync_res["errors"] else "info")
+                        )
+                        db.add(SystemLog(
+                            level=lvl,
+                            source="sync",
+                            message=f"自动同步备份 #{rec.id}:{len(sync_res['synced'])} 成功,{len(sync_res['errors'])} 失败",
+                            context=json.dumps(sync_res, ensure_ascii=False),
+                        ))
+                        db.commit()
+                except Exception as exc:
+                    try:
+                        db.rollback()
+                        db.add(SystemLog(
+                            level="error",
+                            source="sync",
+                            message=f"自动同步备份 #{rec.id} 异常",
+                            context=str(exc),
+                        ))
+                        db.commit()
+                    except Exception:
+                        pass
             results.append({"record_id": rec.id, "status": rec.status})
         # 保留期清理是连接级(扫描该连接所有记录),整批跑一次即可,不必逐 record
         if any_success:

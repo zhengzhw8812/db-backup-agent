@@ -9,5 +9,5 @@ export interface SystemLog {
   created_at: string
 }
 
-export const listLogs = (level?: string) =>
-  client.get<SystemLog[]>('/logs', { params: level ? { level } : {} })
+export const listLogs = (level?: string, limit = 200) =>
+  client.get<SystemLog[]>('/logs', { params: { ...(level ? { level } : {}), limit } })

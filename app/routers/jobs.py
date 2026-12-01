@@ -3,12 +3,13 @@ from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app import config
 from app.db.session import get_db
 from app.db.models import BackupRecord, DbConnection
 from app.deps import get_current_account
+from app.redis_client import get_arq_pool
 from app.schemas.job import JobRunResponse, JobOut, BackupRunRequest
 from app.services.locks import has_running_backup
 from app.services.backup_service import enqueue_backup
@@ -21,13 +22,7 @@ router = APIRouter()
 
 async def _get_arq(app):
     """惰性创建 arq 连接池(测试里可直接覆盖 app.state.arq)。"""
-    if getattr(app.state, "arq", None) is None:
-        from arq import create_pool
-        from arq.connections import RedisSettings
-        # arq 0.28 的 create_pool 首参为 RedisSettings,不能直接传 URL 字符串
-        # (否则 AttributeError: 'str' object has no attribute 'host')
-        app.state.arq = await create_pool(RedisSettings.from_dsn(config.settings.redis_url))
-    return app.state.arq
+    return await get_arq_pool(app)
 
 
 @router.post("/backups/run", response_model=JobRunResponse, status_code=201)
@@ -38,7 +33,11 @@ async def run_now(payload: BackupRunRequest, request: Request, db: Session = Dep
     # 互斥:同一连接已有备份在运行 → 拒绝,避免并发 dump 损坏/资源争抢
     if has_running_backup(db, conn.id) is not None:
         raise HTTPException(status_code=409, detail="该连接已有备份在运行")
-    records = enqueue_backup(db, conn, payload.trigger)
+    try:
+        records = enqueue_backup(db, conn, payload.trigger)
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="该连接已有备份在运行")
     try:
         arq = await _get_arq(request.app)
         await arq.enqueue_job("backup_job", conn.id, [r.id for r in records])
@@ -69,7 +68,12 @@ def cancel(record_id: int, db: Session = Depends(get_db), _=Depends(get_current_
     rec = db.get(BackupRecord, record_id)
     if rec is None:
         raise HTTPException(status_code=404, detail="任务不存在")
-    request_cancel(record_id)
+    if rec.status != "running":
+        raise HTTPException(status_code=409, detail="任务已结束,无法取消")
+    try:
+        request_cancel(record_id)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"任务队列不可用:{exc}")
     return {"ok": True}
 
 

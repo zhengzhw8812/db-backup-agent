@@ -88,14 +88,16 @@ class PostgresAdapter:
         probe_sql = (
             "SELECT 1 WHERE "
             "EXISTS (SELECT 1 FROM pg_roles WHERE rolname = current_user AND rolsuper) "
-            "OR pg_has_role(current_user, 'pg_read_all_data', 'member') "
+            "OR EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'pg_read_all_data' "
+            "   AND pg_has_role(current_user, oid, 'member')) "
             "OR EXISTS (SELECT 1 FROM pg_tables "
             "   WHERE schemaname NOT IN ('pg_catalog','information_schema','pg_toast') "
             "   AND has_table_privilege(current_user, quote_ident(schemaname)||'.'||quote_ident(tablename), 'SELECT')) "
             "OR EXISTS (SELECT 1 FROM pg_views "
             "   WHERE schemaname NOT IN ('pg_catalog','information_schema') "
             "   AND has_table_privilege(current_user, quote_ident(schemaname)||'.'||quote_ident(viewname), 'SELECT')) "
-            "OR (SELECT datdba FROM pg_database WHERE datname = current_database())::regrole::text = current_user "
+            "OR (SELECT datdba FROM pg_database WHERE datname = current_database()) = "
+            "   (SELECT oid FROM pg_roles WHERE rolname = current_user) "
             "LIMIT 1"
         )
         last_err: Exception | None = None

@@ -1,4 +1,5 @@
 from __future__ import annotations
+import asyncio
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
@@ -68,7 +69,8 @@ def download_self_backup(name: str, _=Depends(get_current_account)):
     path = self_backup_dir(config.settings.data_dir) / name
     if not path.is_file():
         raise HTTPException(status_code=404, detail="文件不存在")
-    return FileResponse(path, filename=name, media_type="application/gzip")
+    media_type = "text/plain; charset=utf-8" if name.endswith(".sql") else "application/gzip"
+    return FileResponse(path, filename=name, media_type=media_type)
 
 
 @router.post("/self-backup/import")
@@ -77,11 +79,12 @@ async def import_sql(file: UploadFile = File(...), _=Depends(get_current_account
     from app import config
     from app.services.self_backup import stage_restore
 
-    data = await file.read()
-    if len(data) > 20 * 1024 * 1024:
+    max_bytes = 20 * 1024 * 1024
+    data = await file.read(max_bytes + 1)
+    if len(data) > max_bytes:
         raise HTTPException(status_code=413, detail="文件超过 20MB 上限")
     try:
-        stage_restore(config.settings.data_dir, data.decode("utf-8", "replace"))
+        await asyncio.to_thread(stage_restore, config.settings.data_dir, data.decode("utf-8", "replace"))
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     return {"staged": True, "message": "已暂存,重启容器后生效"}

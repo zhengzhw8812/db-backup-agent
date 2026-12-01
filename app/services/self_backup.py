@@ -12,7 +12,9 @@ import os
 import re
 import shutil
 import sqlite3 as _sq
+import tempfile
 import time
+import uuid
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -59,21 +61,29 @@ def restore_lock(data_dir: Path):
 
 def wait_for_restore(data_dir: Path, timeout: float = 120.0) -> None:
     """worker 启动时调用:若 web 正在还原则等待其完成(最多 timeout 秒)。"""
-    lock_dir = Path(data_dir) / "sqlite"
+    data_dir = Path(data_dir)
+    lock_dir = data_dir / "sqlite"
     lock_dir.mkdir(parents=True, exist_ok=True)
+    pending = data_dir / PENDING
     f = open(lock_dir / ".restore.lock", "w")
     deadline = time.monotonic() + timeout
     try:
         while True:
             try:
                 fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                break  # 拿到锁 = web 已完成还原(释放)
             except BlockingIOError:
                 if time.monotonic() > deadline:
                     break  # 超时放行(还原进程自身有超时保护)
-                time.sleep(0.5)
-        # 拿到锁后立刻释放(worker 只需要等待,不需要持有)
-        fcntl.flock(f, fcntl.LOCK_UN)
+                time.sleep(0.2)
+                continue
+            if not pending.exists() or time.monotonic() > deadline:
+                break  # 拿到锁且暂存已应用(或已超时)
+            fcntl.flock(f, fcntl.LOCK_UN)
+            time.sleep(0.2)
+        try:
+            fcntl.flock(f, fcntl.LOCK_UN)
+        except OSError:
+            pass
     finally:
         f.close()
 
@@ -100,7 +110,7 @@ def _guarded_conn(path: Path, *, read_only: bool = False):
 
 def _validate_script(sql_text: str, workdir: Path) -> None:
     """在临时空库执行脚本,校验核心表存在。不合法 → ValueError。"""
-    probe = workdir / ".probe-restore.db"
+    probe = Path(workdir) / f".probe-restore-{uuid.uuid4().hex}.db"
     try:
         conn = _guarded_conn(probe)
         try:
@@ -128,9 +138,18 @@ def stage_restore(data_dir: Path, sql_text: str) -> Path:
     data_dir = Path(data_dir)
     _validate_script(sql_text, data_dir)
     pending = data_dir / PENDING
-    tmp = pending.with_suffix(".tmp")
-    tmp.write_text(sql_text)
-    os.replace(tmp, pending)  # 原子写:崩溃不会留下半截暂存脚本
+    pending.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".restore-pending.", suffix=".tmp", dir=str(pending.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(sql_text)
+        os.replace(tmp_path, pending)  # 原子写:崩溃不会留下半截暂存脚本
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
     return pending
 
 
@@ -151,11 +170,11 @@ def run_self_backup(data_dir: Path, keep: int = KEEP, db: Session | None = None)
 
     name = f"app-{utcnow().strftime('%Y%m%d-%H%M%S')}.db.gz"
     out = sdir / name
-    tmp_sqlite = sdir / f".snapshot-{name}.db"
+    tmp_sqlite = sdir / f".snapshot-{uuid.uuid4().hex}.db"
     try:
         conn = _sq.connect(live)
         try:
-            conn.execute(f"VACUUM INTO '{tmp_sqlite}'")
+            conn.execute("VACUUM INTO ?", (str(tmp_sqlite),))
         finally:
             conn.close()
         with open(tmp_sqlite, "rb") as fin, gzip.open(out, "wb", compresslevel=6) as fout:
@@ -195,11 +214,11 @@ def export_sql_dump(data_dir: Path, keep: int = KEEP, db: Session | None = None)
 
     name = f"app-{utcnow().strftime('%Y%m%d-%H%M%S')}.sql"
     out = sdir / name
-    snap = sdir / f".snapshot-{name}.db"
+    snap = sdir / f".snapshot-{uuid.uuid4().hex}.db"
     try:
         conn = _sq.connect(live)
         try:
-            conn.execute(f"VACUUM INTO '{snap}'")
+            conn.execute("VACUUM INTO ?", (str(snap),))
         finally:
             conn.close()
         conn = _sq.connect(snap)
@@ -260,11 +279,11 @@ def maybe_restore(data_dir: Path) -> Path | None:
     if not pending.exists():
         return None
     tmp_new = data_dir / "sqlite" / ".restore-new.db"
-    probe = data_dir / "sqlite" / ".restore-check.db"
     try:
         with restore_lock(data_dir):
+            sql_text = pending.read_text()
             # 复验(含 authorizer/时限):暂存期间配置可能已变化
-            _validate_script(pending.read_text(), data_dir)
+            _validate_script(sql_text, data_dir)
 
             live = data_dir / "sqlite" / "app.db"
             if live.exists():
@@ -282,10 +301,11 @@ def maybe_restore(data_dir: Path) -> Path | None:
                 for old in pres[:-PRE_RESTORE_KEEP]:
                     old.unlink(missing_ok=True)
 
-            # 在临时库中构建新库 → 清理旧 WAL/SHM → 原子替换
-            conn = _sq.connect(tmp_new)
+            # 在临时库中构建新库 → 清理旧 WAL/SHM → 原子替换(使用 _guarded_conn 防绕过)
+            tmp_new.unlink(missing_ok=True)
+            conn = _guarded_conn(tmp_new)
             try:
-                conn.executescript(pending.read_text())
+                conn.executescript(sql_text)
             finally:
                 conn.close()
             for suffix in ("-wal", "-shm"):
@@ -294,11 +314,11 @@ def maybe_restore(data_dir: Path) -> Path | None:
                 except OSError:
                     pass
             os.replace(tmp_new, live)
-        pending.unlink(missing_ok=True)
+            pending.unlink(missing_ok=True)
         return live
     except Exception:
         # 任何失败:放弃还原,旧库原样启动;清干净中间产物避免下次启动残留
-        for p in (pending, tmp_new, probe):
+        for p in (pending, tmp_new):
             try:
                 p.unlink(missing_ok=True)
             except OSError:

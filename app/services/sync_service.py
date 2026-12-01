@@ -23,8 +23,8 @@ def _cloud_config(dest: CloudDestination, crypto: Crypto) -> CloudConfig:
         mount_point = str(mount_service.mount_point(dest.id))
     return CloudConfig(
         endpoint=dest.endpoint,
-        access_key=crypto.decrypt(dest.access_key_enc),
-        secret_key=crypto.decrypt(dest.secret_enc),
+        access_key=crypto.decrypt(dest.access_key_enc) if dest.access_key_enc else "",
+        secret_key=crypto.decrypt(dest.secret_enc) if dest.secret_enc else "",
         bucket=dest.bucket,
         region=dest.region,
         secure=dest.secure,

@@ -4,11 +4,13 @@ defineProps<{ title: string; description?: string }>()
 
 <template>
   <div class="page-header">
-    <div>
-      <h2 class="ph-title">{{ title }}</h2>
+    <div class="ph-main">
+      <h1 class="ph-title">{{ title }}</h1>
       <p v-if="description" class="ph-desc">{{ description }}</p>
     </div>
-    <div class="ph-actions"><slot /></div>
+    <div class="ph-actions">
+      <slot />
+    </div>
   </div>
 </template>
 
@@ -17,14 +19,36 @@ defineProps<{ title: string; description?: string }>()
   display: flex;
   align-items: flex-end;
   justify-content: space-between;
-  gap: 12px;
+  gap: 14px;
   flex-wrap: wrap;
-  margin-bottom: 16px;
+  margin-bottom: 20px;
 }
-.ph-title { margin: 0; font-size: 20px; font-weight: 700 }
-.ph-desc { margin: 4px 0 0; opacity: .65; font-size: 13px }
-@media (max-width: 767px) {
-  .ph-actions { width: 100% }
-  .ph-actions :deep(.n-button) { min-height: 44px }
+
+.ph-title {
+  margin: 0;
+  font-size: 22px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+  color: var(--text-primary);
+}
+
+.ph-desc {
+  margin: 4px 0 0;
+  color: var(--text-muted);
+  font-size: 13.5px;
+}
+
+.ph-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 1023px) {
+  .ph-actions {
+    width: 100%;
+  }
 }
 </style>

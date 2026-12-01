@@ -10,8 +10,19 @@ router = APIRouter()
 
 
 @router.get("/schedules", response_model=list[ScheduleOut])
-def list_(db: Session = Depends(get_db), _=Depends(get_current_account)):
-    return svc.list_schedules(db)
+def list_(request: Request, db: Session = Depends(get_db), _=Depends(get_current_account)):
+    rows = svc.list_schedules(db)
+    sched = getattr(request.app.state, "scheduler", None)
+    if sched is not None and sched.running:
+        changed = False
+        for s in rows:
+            nxt = sched.next_run_at(s.id) if s.enabled else None
+            if s.next_run_at != nxt:
+                s.next_run_at = nxt
+                changed = True
+        if changed:
+            db.commit()
+    return rows
 
 
 @router.post("/schedules", response_model=ScheduleOut, status_code=201)
@@ -30,11 +41,14 @@ def create(payload: ScheduleCreate, request: Request, db: Session = Depends(get_
 
 @router.put("/schedules/{sid}", response_model=ScheduleOut)
 def update(sid: int, payload: ScheduleUpdate, request: Request, db: Session = Depends(get_db), _=Depends(get_current_account)):
+    existing = svc._get(db, sid)
+    snapshot = (existing.cron_expr, existing.enabled, existing.retention_days)
     s = svc.update_schedule(db, sid, payload)
     try:
         request.app.state.scheduler.upsert(s)
     except Exception:
-        db.rollback()
+        s.cron_expr, s.enabled, s.retention_days = snapshot
+        db.commit()
         raise HTTPException(status_code=500, detail="调度注册失败")
     s.next_run_at = request.app.state.scheduler.next_run_at(s.id)
     db.commit(); db.refresh(s)

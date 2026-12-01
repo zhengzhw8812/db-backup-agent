@@ -17,6 +17,8 @@ class RedisAdapter:
             cmd += ["-h", info.host]
         if info.port:
             cmd += ["-p", str(info.port)]
+        if info.username:
+            cmd += ["--user", info.username]
         return cmd
 
     def dump_argv(self, info: ConnectionInfo, dest_path: str) -> list[str]:

@@ -33,7 +33,16 @@ def run_verify(db: Session, rec: BackupRecord, backup_dir: Path) -> BackupRecord
             with open(local, "rb") as fin:
                 while chunk := fin.read(65536):
                     h.update(chunk)
-                    d.decompress(chunk)
+                    buf = chunk
+                    while buf:
+                        d.decompress(buf)
+                        if d.eof:
+                            buf = d.unused_data
+                            if buf:
+                                # 支持 RFC 1952 多成员拼接 gzip 流;非 gzip 尾字节立即报错且不积压内存
+                                d = zlib.decompressobj(zlib.MAX_WBITS | 16)
+                        else:
+                            buf = b""
             if not d.eof:
                 error = "gzip 数据损坏:流被截断"
             elif d.unused_data:

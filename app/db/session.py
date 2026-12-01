@@ -20,10 +20,9 @@ def init_engine(db_url: str) -> None:
         def _tune_sqlite(dbapi_conn, _connection_record):
             cur = dbapi_conn.cursor()
             cur.execute("PRAGMA foreign_keys=ON")
-            # WAL:读写不互斥;busy_timeout:写锁等待 5s 而非立刻报 database is locked;
-            # synchronous=NORMAL:WAL 下的安全持久化折中。Web/worker/调度器多进程共写同一库。
-            cur.execute("PRAGMA journal_mode=WAL")
+            # 先设 busy_timeout 再切 WAL,避免多进程同时建连时 WAL 切换直接报 database is locked
             cur.execute("PRAGMA busy_timeout=5000")
+            cur.execute("PRAGMA journal_mode=WAL")
             cur.execute("PRAGMA synchronous=NORMAL")
             cur.close()
 

@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import tempfile
 from pathlib import Path
 
 from sqlalchemy.orm import Session
@@ -34,8 +35,17 @@ def _run(argv: list[str]) -> None:
         raise RuntimeError(f"挂载命令失败: {proc.stderr.decode('utf-8', 'replace').strip()}")
 
 
+def _require_clean(cfg: dict, key: str, label: str) -> str:
+    val = (cfg.get(key) or "").strip()
+    if not val:
+        raise ValueError(f"挂载配置缺少 {label}")
+    if "\n" in val or "\r" in val or "\x00" in val:
+        raise ValueError(f"挂载配置 {label} 包含非法控制字符")
+    return val
+
+
 def mount_destination(dest: CloudDestination, crypto: Crypto) -> None:
-    """挂载单个 nfs/smb 目的地(幂等)。失败抛 RuntimeError(含 stderr)。"""
+    """挂载单个 nfs/smb 目的地(幂等)。失败抛 RuntimeError/ValueError。"""
     mp = mount_point(dest.id)
     if os.path.ismount(mp):
         return
@@ -43,33 +53,45 @@ def mount_destination(dest: CloudDestination, crypto: Crypto) -> None:
     mp.mkdir(parents=True, exist_ok=True)
 
     if dest.provider == "nfs":
+        server = _require_clean(cfg, "server", "server")
+        export = _require_clean(cfg, "export", "export")
+        if server.startswith("-"):
+            raise ValueError("NFS 服务器地址不能以 '-' 开头")
         version = cfg.get("version", "nfs4")
         if version == "nfs3":
-            argv = ["mount", "-t", "nfs", "-o", "vers=3,nolock",
-                    f"{cfg['server']}:{cfg['export']}", str(mp)]
+            argv = ["mount", "-t", "nfs", "-o", "vers=3,nolock", "--",
+                    f"{server}:{export}", str(mp)]
         else:
-            argv = ["mount", "-t", "nfs4", "-o", "vers=4.1",
-                    f"{cfg['server']}:{cfg['export']}", str(mp)]
+            argv = ["mount", "-t", "nfs4", "-o", "vers=4.1", "--",
+                    f"{server}:{export}", str(mp)]
         _run(argv)
     elif dest.provider == "smb":
-        # 凭据走 0600 临时文件,绝不让密码出现在命令行/进程列表
+        server = _require_clean(cfg, "server", "server")
+        share = _require_clean(cfg, "share", "share")
+        if server.startswith("-"):
+            raise ValueError("SMB 服务器地址不能以 '-' 开头")
+        username = (cfg.get("username") or "guest")
+        password = crypto.decrypt(dest.mount_password_enc) if dest.mount_password_enc else ""
+        domain = cfg.get("domain") or ""
+        for field_val in (username, password, domain):
+            if "\n" in field_val or "\r" in field_val or "\x00" in field_val:
+                raise ValueError("SMB 凭据不能包含换行符")
+        # 凭据走 0600 唯一临时文件,绝不让密码出现在命令行/进程列表
         creds_dir = MOUNT_ROOT / ".creds"
         creds_dir.mkdir(parents=True, exist_ok=True)
-        creds = creds_dir / f"dest-{dest.id}.creds"
-        lines = [f"username={cfg.get('username') or 'guest'}"]
-        password = crypto.decrypt(dest.mount_password_enc) if dest.mount_password_enc else ""
-        lines.append(f"password={password}")
-        if cfg.get("domain"):
-            lines.append(f"domain={cfg['domain']}")
-        creds.write_text("\n".join(lines) + "\n")
-        os.chmod(creds, 0o600)
+        lines = [f"username={username}", f"password={password}"]
+        if domain:
+            lines.append(f"domain={domain}")
+        fd, creds_path = tempfile.mkstemp(prefix=f"dest-{dest.id}-", suffix=".creds", dir=str(creds_dir))
         try:
-            argv = ["mount", "-t", "cifs", "-o", f"vers=3.0,credentials={creds}",
-                    f"//{cfg['server']}/{cfg['share']}", str(mp)]
+            with os.fdopen(fd, "w") as f:
+                f.write("\n".join(lines) + "\n")
+            argv = ["mount", "-t", "cifs", "-o", f"vers=3.0,credentials={creds_path}", "--",
+                    f"//{server}/{share}", str(mp)]
             _run(argv)
         finally:
             try:
-                creds.unlink()
+                os.unlink(creds_path)
             except FileNotFoundError:
                 pass
     else:

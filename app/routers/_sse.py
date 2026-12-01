@@ -1,7 +1,7 @@
 from __future__ import annotations
 import json
 
-TERMINAL = ("success", "failed", "cancelled")
+TERMINAL = ("success", "failed", "cancelled", "partial", "passed")
 
 # SSE 防缓冲:X-Accel-Buffering: no 让 nginx 系反代关闭攒批;no-cache 防中间缓存
 SSE_HEADERS = {"X-Accel-Buffering": "no", "Cache-Control": "no-cache"}
@@ -35,6 +35,8 @@ async def event_stream(record_id: int, kind: str):
     channel = f"{kind}:{record_id}"
 
     initial = _read_status(record_id, kind)
+    if initial is None:
+        return
     if initial in TERMINAL:
         yield f"data: {json.dumps({'stage': initial})}\n\n"
         return
@@ -42,14 +44,15 @@ async def event_stream(record_id: int, kind: str):
     from app.redis_client import get_async_redis
 
     pubsub = get_async_redis().pubsub()
-    await pubsub.subscribe(channel)
     try:
+        await pubsub.subscribe(channel)
         status = _read_status(record_id, kind)
+        if status is None:
+            return
         if status in TERMINAL:
             yield f"data: {json.dumps({'stage': status})}\n\n"
             return
-        if status:
-            yield f"data: {json.dumps({'stage': status})}\n\n"
+        yield f"data: {json.dumps({'stage': status})}\n\n"
         async for msg in pubsub.listen():
             if msg.get("type") == "message":
                 data = msg["data"].decode() if isinstance(msg["data"], bytes) else msg["data"]
@@ -60,5 +63,8 @@ async def event_stream(record_id: int, kind: str):
                 except Exception:
                     pass
     finally:
-        await pubsub.unsubscribe(channel)
+        try:
+            await pubsub.unsubscribe(channel)
+        except Exception:
+            pass
         await pubsub.close()

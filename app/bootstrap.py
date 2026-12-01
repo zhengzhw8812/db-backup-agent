@@ -1,3 +1,4 @@
+import fcntl
 import json
 import os
 import secrets
@@ -27,30 +28,36 @@ def bootstrap_keys() -> tuple[str, str]:
     keys_dir = config.settings.keys_dir
     keys_dir.mkdir(parents=True, exist_ok=True)
     key_file = keys_dir / "keys.json"
-    if key_file.exists():
-        # 修复历史/手动编辑遗留的宽松权限(fernet_key 可解密所有存储凭据)
+    lock_file = keys_dir / ".bootstrap.lock"
+    with open(lock_file, "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
         try:
-            os.chmod(key_file, 0o600)
-        except OSError:
-            pass
-        data = json.loads(key_file.read_text())
-        return data["secret_key"], data["fernet_key"]
+            if key_file.exists():
+                # 修复历史/手动编辑遗留的宽松权限(fernet_key 可解密所有存储凭据)
+                try:
+                    os.chmod(key_file, 0o600)
+                except OSError:
+                    pass
+                data = json.loads(key_file.read_text())
+                return data["secret_key"], data["fernet_key"]
 
-    secret_key = secrets.token_urlsafe(48)
-    fernet_key = Fernet.generate_key().decode("ascii")
-    payload = json.dumps({"secret_key": secret_key, "fernet_key": fernet_key})
+            secret_key = secrets.token_urlsafe(48)
+            fernet_key = Fernet.generate_key().decode("ascii")
+            payload = json.dumps({"secret_key": secret_key, "fernet_key": fernet_key})
 
-    tmp_fd, tmp_path = tempfile.mkstemp(dir=keys_dir, prefix=".keys.", suffix=".tmp")
-    try:
-        with os.fdopen(tmp_fd, "w") as f:
-            f.write(payload)
-        os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, key_file)
-    except BaseException:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-        raise
+            tmp_fd, tmp_path = tempfile.mkstemp(dir=keys_dir, prefix=".keys.", suffix=".tmp")
+            try:
+                with os.fdopen(tmp_fd, "w") as f:
+                    f.write(payload)
+                os.chmod(tmp_path, 0o600)
+                os.replace(tmp_path, key_file)
+            except BaseException:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+                raise
 
-    return secret_key, fernet_key
+            return secret_key, fernet_key
+        finally:
+            fcntl.flock(lf, fcntl.LOCK_UN)

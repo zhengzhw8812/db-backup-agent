@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from app import config
 from app.db.session import get_db
-from app.db.models import BackupRecord
+from app.db.models import BackupRecord, RestoreRecord
 from app.schemas.job import VerifyRunResponse
 from app.deps import get_current_account
 from app.schemas.job import BackupFileOut
@@ -26,9 +26,9 @@ def _resolve(record: BackupRecord) -> Path:
         raise HTTPException(status_code=404, detail="文件不存在")
     base = _backup_dir().resolve()
     path = (base / record.file_path).resolve()
-    if path != base and base not in path.parents:
+    if base not in path.parents:
         raise HTTPException(status_code=404, detail="文件不存在")
-    if not path.exists():
+    if not path.is_file():
         raise HTTPException(status_code=404, detail="文件不存在")
     return path
 
@@ -54,6 +54,15 @@ def delete_backup(record_id: int, request: Request, db: Session = Depends(get_db
     rec = db.get(BackupRecord, record_id)
     if rec is None:
         raise HTTPException(status_code=404, detail="记录不存在")
+    if rec.status == "running" or rec.verify_status == "running":
+        raise HTTPException(status_code=409, detail="该备份正在执行或验证中,无法删除")
+    active_restore = (
+        db.query(RestoreRecord)
+        .filter(RestoreRecord.backup_record_id == record_id, RestoreRecord.status == "running")
+        .first()
+    )
+    if active_restore is not None:
+        raise HTTPException(status_code=409, detail="该备份正在被恢复,无法删除")
     # 先删记录再删文件:若 commit 失败,文件仍在,记录也仍在(一致);反之会留指向缺失文件的记录
     file_path = None
     if rec.file_path:
@@ -84,6 +93,7 @@ async def verify_backup(record_id: int, request: Request, db: Session = Depends(
     if rec.verify_status == "running":
         raise HTTPException(status_code=409, detail="该备份已有验证在进行")
     # 进入 running 占位:防重复全文件扫描;verify_job 终态会覆盖为 passed/failed
+    prev_status, prev_error = rec.verify_status, rec.verify_error
     rec.verify_status = "running"
     rec.verify_error = None
     db.commit()
@@ -93,5 +103,8 @@ async def verify_backup(record_id: int, request: Request, db: Session = Depends(
         arq = await _get_arq(request.app)
         await arq.enqueue_job("verify_job", record_id)
     except Exception as exc:
+        rec.verify_status = prev_status
+        rec.verify_error = prev_error
+        db.commit()
         raise HTTPException(status_code=503, detail=f"任务队列不可用:{exc}")
     return VerifyRunResponse(record_id=record_id, status="queued")

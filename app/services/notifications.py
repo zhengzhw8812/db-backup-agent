@@ -6,8 +6,11 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac as hmac_mod
+import ipaddress
 import json
+import re
 import smtplib
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -15,41 +18,79 @@ from email.mime.text import MIMEText
 
 from sqlalchemy.orm import Session
 
-from app.db.models import DbConnection, BackupRecord, NotificationConfig, NotificationChannel
+from app.db.models import DbConnection, BackupRecord, NotificationConfig, NotificationChannel, SystemLog
 from app.core.crypto import Crypto
 
 
-# 企业微信 access_token 进程级缓存:corp_id -> (token, 过期 epoch)。
-# 避免每次发送都重新拉取 token(额外往返 + 触发频率限制)。
-_wechat_token_cache: dict[str, tuple[str, float]] = {}
+# 企业微信 access_token 进程级缓存:(corp_id, secret_hash) -> (token, 过期 epoch)。
+# 避免每次发送都重新拉取 token,同时隔离同 corp 下多应用及 secret 轮换。
+_wechat_token_cache: dict[tuple[str, str], tuple[str, float]] = {}
+_wechat_token_lock = threading.Lock()
 _TOKEN_REFRESH_MARGIN = 300  # 提前 5 分钟视为过期,留刷新余量
+_SERVERCHAN_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _validate_feishu_webhook(url: str) -> str:
+    parsed = urllib.parse.urlparse((url or "").strip())
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise ValueError("飞书 Webhook 必须为合法的 https:// 地址")
+    host = parsed.hostname
+    if host.lower() == "localhost":
+        raise ValueError("飞书 Webhook 不允许指向本机或内网地址")
+    try:
+        ip = ipaddress.ip_address(host)
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+            raise ValueError("飞书 Webhook 不允许指向本机或内网 IP")
+    except ValueError as exc:
+        if "不允许" in str(exc):
+            raise
+    return url.strip()
 
 
 def _send_email(config: dict, subject: str, body: str, password: str) -> None:
+    smtp_from = config.get("smtp_from") or config.get("smtp_user") or ""
     msg = MIMEText(body, "plain", "utf-8")
     msg["Subject"] = subject
-    msg["From"] = config.get("smtp_from") or ""
+    msg["From"] = smtp_from
     recipients = [r.strip() for r in (config.get("recipients") or "").split(",") if r.strip()]
     msg["To"] = ", ".join(recipients)
-    if config.get("smtp_ssl"):
-        server = smtplib.SMTP_SSL(config.get("smtp_host"), int(config.get("smtp_port") or 25), timeout=30)
+    ssl_mode = bool(config.get("smtp_ssl"))
+    default_port = 465 if ssl_mode else 25
+    port = int(config.get("smtp_port") or default_port)
+    if ssl_mode:
+        server = smtplib.SMTP_SSL(config.get("smtp_host"), port, timeout=30)
     else:
-        server = smtplib.SMTP(config.get("smtp_host"), int(config.get("smtp_port") or 25), timeout=30)
-        if config.get("smtp_starttls"):
-            server.starttls()
+        server = smtplib.SMTP(config.get("smtp_host"), port, timeout=30)
     try:
+        if not ssl_mode and config.get("smtp_starttls"):
+            server.starttls()
         if config.get("smtp_user"):
             server.login(config["smtp_user"], password or "")
-        server.sendmail(config.get("smtp_from") or "", recipients, msg.as_string())
+        server.sendmail(smtp_from, recipients, msg.as_string())
     finally:
-        server.quit()
+        try:
+            server.quit()
+        except Exception:
+            try:
+                server.close()
+            except Exception:
+                pass
 
 
-def _wechat_token(corp_id: str, secret: str) -> str:
+def _wechat_cache_key(corp_id: str, secret: str) -> tuple[str, str]:
+    return (corp_id, hashlib.sha256((secret or "").encode("utf-8")).hexdigest())
+
+
+def _wechat_token(corp_id: str, secret: str, *, force_refresh: bool = False) -> str:
+    key = _wechat_cache_key(corp_id, secret)
     now = time.time()
-    cached = _wechat_token_cache.get(corp_id)
-    if cached and cached[1] > now + _TOKEN_REFRESH_MARGIN:
-        return cached[0]
+    with _wechat_token_lock:
+        if force_refresh:
+            _wechat_token_cache.pop(key, None)
+        else:
+            cached = _wechat_token_cache.get(key)
+            if cached and cached[1] > now + _TOKEN_REFRESH_MARGIN:
+                return cached[0]
     url = (f"https://qyapi.weixin.qq.com/cgi-bin/gettoken?"
            f"corpid={urllib.parse.quote(corp_id)}&corpsecret={urllib.parse.quote(secret)}")
     with urllib.request.urlopen(url, timeout=10) as resp:
@@ -58,24 +99,31 @@ def _wechat_token(corp_id: str, secret: str) -> str:
         raise RuntimeError(f"企业微信 token 失败: {data}")
     token = data["access_token"]
     expires_in = int(data.get("expires_in", 7200) or 7200)
-    _wechat_token_cache[corp_id] = (token, now + expires_in)
+    with _wechat_token_lock:
+        _wechat_token_cache[key] = (token, now + expires_in)
     return token
 
 
 def _send_wechat(config: dict, content: str, secret: str) -> None:
-    token = _wechat_token(config["corp_id"], secret or "")
-    url = f"https://qyapi.weixin.qq.com/cgi-bin/message/send?access_token={token}"
-    body = json.dumps({"touser": "@all", "msgtype": "text",
-                       "agentid": int(config["agent_id"]), "text": {"content": content}}).encode()
-    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(req, timeout=10) as resp:
-        data = json.loads(resp.read())
-    if data.get("errcode"):
+    corp_id = config["corp_id"]
+    for attempt in range(2):
+        token = _wechat_token(corp_id, secret or "", force_refresh=(attempt > 0))
+        url = f"https://qyapi.weixin.qq.com/cgi-bin/message/send?access_token={token}"
+        body = json.dumps({"touser": "@all", "msgtype": "text",
+                           "agentid": int(config["agent_id"]), "text": {"content": content}}).encode()
+        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read())
+        errcode = data.get("errcode")
+        if not errcode:
+            return
+        if errcode in (40014, 42001) and attempt == 0:
+            continue
         raise RuntimeError(f"企业微信发送失败: {data}")
 
 
-def _http_post(url: str, *, json_body: dict | None = None, form: dict | None = None) -> None:
-    """标准库 HTTP POST(json 或表单),非 2xx 抛异常。避免为两个通知渠道引入 requests 依赖。"""
+def _http_post(url: str, *, json_body: dict | None = None, form: dict | None = None) -> dict | None:
+    """标准库 HTTP POST(json 或表单),非 2xx 抛异常,返回解析后的 JSON(若为 JSON)。"""
     if form is not None:
         data = urllib.parse.urlencode(form).encode()
         req = urllib.request.Request(url, data=data)
@@ -85,11 +133,19 @@ def _http_post(url: str, *, json_body: dict | None = None, form: dict | None = N
     with urllib.request.urlopen(req, timeout=15) as resp:
         if resp.status >= 400:
             raise RuntimeError(f"HTTP {resp.status}")
+        raw = resp.read()
+        if not raw:
+            return None
+        try:
+            parsed = json.loads(raw)
+            return parsed if isinstance(parsed, dict) else None
+        except Exception:
+            return None
 
 
 def _send_feishu(secret: dict, content: str) -> None:
     """飞书自定义机器人:文本消息;配置了加签密钥时附 timestamp+sign。失败抛异常。"""
-    webhook = secret["webhook"]
+    webhook = _validate_feishu_webhook(secret.get("webhook", ""))
     payload: dict = {"msg_type": "text", "content": {"text": content}}
     if secret.get("sign"):
         timestamp = str(int(time.time()))
@@ -98,12 +154,21 @@ def _send_feishu(secret: dict, content: str) -> None:
         ).decode()
         payload["timestamp"] = timestamp
         payload["sign"] = sign
-    _http_post(webhook, json_body=payload)
+    res = _http_post(webhook, json_body=payload)
+    if isinstance(res, dict):
+        code = res.get("code") if "code" in res else res.get("StatusCode")
+        if code not in (None, 0):
+            raise RuntimeError(f"飞书返回错误: {res}")
 
 
 def _send_serverchan(secret: dict, title: str, content: str) -> None:
     """Server酱 Turbo:推送到个人微信。失败抛异常。"""
-    _http_post(f"https://sctapi.ftqq.com/{secret['sendkey']}.send", form={"title": title, "desp": content})
+    sendkey = (secret.get("sendkey") or "").strip()
+    if not sendkey or not _SERVERCHAN_KEY_RE.match(sendkey):
+        raise ValueError("Server酱 SendKey 格式非法")
+    res = _http_post(f"https://sctapi.ftqq.com/{sendkey}.send", form={"title": title, "desp": content})
+    if isinstance(res, dict) and res.get("code") not in (None, 0):
+        raise RuntimeError(f"Server酱返回错误: {res}")
 
 
 def _channel_secret(ch: NotificationChannel, crypto: Crypto) -> dict:
@@ -137,14 +202,22 @@ def _notify_all(db: Session, crypto: Crypto, *, title: str, content: str) -> lis
         try:
             _send_by_channel(ch, crypto, title=title, content=content)
             ok = True
-        except Exception:
+        except Exception as exc:
             ok = False
+            try:
+                db.add(SystemLog(level="warning", source="notify",
+                                 message=f"通知发送失败({ch.name}/{ch.type}): {exc}"))
+                db.commit()
+            except Exception:
+                db.rollback()
         out.append({"channel_id": ch.id, "name": ch.name, "type": ch.type, "ok": ok})
     return out
 
 
 def notify_backup_result(db: Session, crypto: Crypto, conn: DbConnection, record: BackupRecord) -> list[dict]:
-    """按全局开关发送备份结果通知到所有启用渠道。无渠道 → 空列表。"""
+    """按全局开关发送备份结果通知到所有启用渠道。用户取消不告警;无渠道 → 空列表。"""
+    if record.status == "cancelled":
+        return []
     cfg = db.query(NotificationConfig).first()
     success = record.status == "success"
     if cfg is not None:

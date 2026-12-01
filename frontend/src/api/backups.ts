@@ -18,7 +18,8 @@ export interface BackupFile {
   db_names: string | null  // 备份集:JSON 数组文本
 }
 
-export const listBackups = () => client.get<BackupFile[]>('/backups')
+export const listBackups = (params?: { limit?: number; offset?: number }) =>
+  client.get<BackupFile[]>('/backups', { params })
 export const deleteBackup = (id: number) => client.delete(`/backups/${id}`)
 export const downloadUrl = (id: number) => `/api/v1/backups/${id}/download`
 export const verifyBackup = (id: number) => client.post(`/backups/${id}/verify`)

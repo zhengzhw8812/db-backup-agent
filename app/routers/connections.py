@@ -54,14 +54,16 @@ def update(conn_id: int, payload: ConnectionUpdate, request: Request, db: Sessio
 
 
 @router.delete("/{conn_id}", status_code=204)
-def delete(conn_id: int, db: Session = Depends(get_db), _=Depends(get_current_account)):
-    svc.delete_connection(db, conn_id)
+def delete(conn_id: int, request: Request, db: Session = Depends(get_db), _=Depends(get_current_account)):
+    svc.delete_connection(db, conn_id, scheduler=getattr(request.app.state, "scheduler", None))
 
 
 @router.post("/{conn_id}/test")
 def test(conn_id: int, request: Request, db: Session = Depends(get_db), _=Depends(get_current_account)):
     try:
         svc.test_connection(db, request.app.state.crypto, conn_id)
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     return {"ok": True}
@@ -71,6 +73,8 @@ def test(conn_id: int, request: Request, db: Session = Depends(get_db), _=Depend
 def list_databases_pre(payload: ConnectionProbe, request: Request, _=Depends(get_current_account)):
     try:
         dbs = svc.list_databases_for_payload(payload)
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     return dbs
@@ -80,6 +84,8 @@ def list_databases_pre(payload: ConnectionProbe, request: Request, _=Depends(get
 def list_databases_post(conn_id: int, request: Request, db: Session = Depends(get_db), _=Depends(get_current_account)):
     try:
         dbs = svc.list_databases_for_connection(db, request.app.state.crypto, conn_id)
+    except HTTPException:
+        raise
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
     return dbs

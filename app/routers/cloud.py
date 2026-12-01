@@ -4,25 +4,31 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app import config
 from app.db.session import get_db
 from app.db.models import CloudDestination, SyncTarget, BackupRecord, DbConnection
 from app.deps import get_current_account
+from app.redis_client import get_arq_pool
 from app.schemas.cloud import (
     CloudDestinationCreate, CloudDestinationOut,
     SyncTargetCreate, SyncTargetOut, SyncRunRequest,
 )
 from app.cloud.base import get_storage, CloudConfig, _REGISTRY as CLOUD_REGISTRY
+from app.cloud.shares import _clean_prefix
 
 router = APIRouter()
 
 
 async def _get_arq(app):
-    if getattr(app.state, "arq", None) is None:
-        from arq import create_pool
-        from arq.connections import RedisSettings
-        app.state.arq = await create_pool(RedisSettings.from_dsn(config.settings.redis_url))
-    return app.state.arq
+    return await get_arq_pool(app)
+
+
+def _validate_prefix(provider: str, prefix: str) -> str:
+    if provider in ("nfs", "smb"):
+        try:
+            return _clean_prefix(prefix)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+    return prefix.strip("/") if prefix else ""
 
 
 # ---------- cloud-destinations ----------
@@ -45,13 +51,14 @@ def create_destination(payload: CloudDestinationCreate, request: Request,
                        db: Session = Depends(get_db), _=Depends(get_current_account)):
     if payload.provider not in CLOUD_REGISTRY:  # 提交即校验,避免存了非法 provider 到同步时才报错
         raise HTTPException(status_code=400, detail=f"不支持的云存储: {payload.provider}")
+    prefix = _validate_prefix(payload.provider, payload.prefix)
     crypto = request.app.state.crypto
     d = CloudDestination(
         name=payload.name, provider=payload.provider, endpoint=payload.endpoint,
         region=payload.region, bucket=payload.bucket,
         access_key_enc=crypto.encrypt(payload.access_key),
         secret_enc=crypto.encrypt(payload.secret),
-        prefix=payload.prefix, secure=payload.secure, enabled=payload.enabled,
+        prefix=prefix, secure=payload.secure, enabled=payload.enabled,
         mount_config=payload.mount.model_dump_json(exclude_none=True) if payload.mount else None,
         mount_password_enc=crypto.encrypt(payload.mount_password) if payload.mount_password else None,
     )
@@ -80,15 +87,18 @@ def update_destination(dest_id: int, payload: CloudDestinationCreate, request: R
     if payload.provider != d.provider:
         raise HTTPException(status_code=422, detail="云目标类型不可修改;如需更换请删除后新建")
     crypto = request.app.state.crypto
+    prefix = _validate_prefix(d.provider, payload.prefix)
 
     new_mount_json = payload.mount.model_dump_json(exclude_none=True) if payload.mount else None
-    remount_needed = d.provider in ("nfs", "smb") and new_mount_json != d.mount_config
+    remount_needed = d.provider in ("nfs", "smb") and (
+        (new_mount_json is not None and new_mount_json != d.mount_config) or bool(payload.mount_password)
+    )
 
     d.name = payload.name
     d.endpoint = payload.endpoint
     d.region = payload.region
     d.bucket = payload.bucket
-    d.prefix = payload.prefix
+    d.prefix = prefix
     d.secure = payload.secure
     d.enabled = payload.enabled
     if new_mount_json is not None:
@@ -166,19 +176,19 @@ def test_destination(dest_id: int, request: Request,
     if d is None:
         raise HTTPException(status_code=404, detail="云目标不存在")
     crypto = request.app.state.crypto
-    if d.provider in ("nfs", "smb"):
-        from app.services import mount_service
-
-        mount_service.mount_destination(d, crypto)  # 幂等:已挂载则跳过
-        cfg = CloudConfig(endpoint="", access_key="", secret_key="", bucket="",
-                          prefix=d.prefix, mount_point=str(mount_service.mount_point(d.id)))
-    else:
-        cfg = CloudConfig(
-            endpoint=d.endpoint, access_key=crypto.decrypt(d.access_key_enc),
-            secret_key=crypto.decrypt(d.secret_enc), bucket=d.bucket,
-            region=d.region, secure=d.secure, prefix=d.prefix,
-        )
     try:
+        if d.provider in ("nfs", "smb"):
+            from app.services import mount_service
+
+            mount_service.mount_destination(d, crypto)  # 幂等:已挂载则跳过
+            cfg = CloudConfig(endpoint="", access_key="", secret_key="", bucket="",
+                              prefix=d.prefix, mount_point=str(mount_service.mount_point(d.id)))
+        else:
+            cfg = CloudConfig(
+                endpoint=d.endpoint, access_key=crypto.decrypt(d.access_key_enc),
+                secret_key=crypto.decrypt(d.secret_enc), bucket=d.bucket,
+                region=d.region, secure=d.secure, prefix=d.prefix,
+            )
         get_storage(d.provider).test(cfg)
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc))
@@ -228,6 +238,9 @@ async def sync_run(payload: SyncRunRequest, request: Request,
         raise HTTPException(status_code=404, detail="备份记录不存在")
     if backup.status != "success" or not backup.file_path:
         raise HTTPException(status_code=400, detail="该备份不可用于同步")
-    arq = await _get_arq(request.app)
-    await arq.enqueue_job("sync_job", backup.id)
+    try:
+        arq = await _get_arq(request.app)
+        await arq.enqueue_job("sync_job", backup.id)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"任务队列不可用:{exc}")
     return {"ok": True, "backup_record_id": backup.id}

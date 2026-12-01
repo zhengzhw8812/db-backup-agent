@@ -1,6 +1,6 @@
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from starlette.middleware.sessions import SessionMiddleware
 
 from app.config import settings
@@ -15,13 +15,12 @@ from app.routers import self_backup as self_backup_router
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # 启动时补齐新列/回填,再清理上次崩溃残留的 running 记录
-    from app.services.maintenance import migrate_schema, reap_stale_running, migrate_notification_channels
+    # 启动时补齐新列/回填(残留 running 记录由 worker 启动时统一收割,避免 web 重启误杀在途任务)
+    from app.services.maintenance import migrate_schema, migrate_notification_channels
     db = next(get_db())
     try:
         migrate_schema(db)
         migrate_notification_channels(db, app.state.crypto)
-        reap_stale_running(db)
     finally:
         db.close()
 
@@ -57,6 +56,17 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         sched.stop()
+        if getattr(app.state, "arq", None) is not None:
+            try:
+                close_fn = getattr(app.state.arq, "aclose", None) or getattr(app.state.arq, "close", None)
+                if close_fn is not None:
+                    res = close_fn()
+                    if hasattr(res, "__await__"):
+                        await res
+            except Exception:
+                pass
+        from app.redis_client import close_async_redis
+        await close_async_redis()
 
 
 def create_app() -> FastAPI:
@@ -111,6 +121,9 @@ def create_app() -> FastAPI:
 
         @app.get("/{full_path:path}")
         async def _spa(full_path: str):
+            # 未知 /api/* 路径返回 404,不回退 SPA HTML
+            if full_path == "api" or full_path.startswith("api/"):
+                raise HTTPException(status_code=404, detail="Not Found")
             # 仅当解析后路径仍在 static_dir 内且是文件时才返回该文件;
             # 否则一律回退 index.html(客户端路由 + 防 ../../etc/passwd 遍历)。
             base = static_dir.resolve()

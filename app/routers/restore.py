@@ -3,12 +3,13 @@ from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Query
 from fastapi.responses import StreamingResponse
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app import config
 from app.db.session import get_db
 from app.db.models import BackupRecord, DbConnection, RestoreRecord
 from app.deps import get_current_account
+from app.redis_client import get_arq_pool
 from app.schemas.restore import RestoreRequest, RestoreRunResponse, RestoreOut
 from app.services.locks import has_running_restore
 from app.workers.progress import request_cancel
@@ -20,11 +21,7 @@ router = APIRouter()
 
 async def _get_arq(app):
     """惰性创建 arq 连接池(测试里可直接覆盖 app.state.arq)。"""
-    if getattr(app.state, "arq", None) is None:
-        from arq import create_pool
-        from arq.connections import RedisSettings
-        app.state.arq = await create_pool(RedisSettings.from_dsn(config.settings.redis_url))
-    return app.state.arq
+    return await get_arq_pool(app)
 
 
 @router.post("/restore", response_model=RestoreRunResponse, status_code=201)
@@ -38,12 +35,21 @@ async def run_restore_route(payload: RestoreRequest, request: Request,
     target = db.get(DbConnection, payload.target_connection_id)
     if target is None:
         raise HTTPException(status_code=404, detail="目标连接不存在")
+    source = db.get(DbConnection, backup.connection_id)
+    if source is not None and source.type != target.type:
+        raise HTTPException(status_code=400, detail=f"备份源({source.type})与目标连接({target.type})数据库类型不匹配")
     # 互斥:同一目标连接已有恢复在运行 → 拒绝
     if has_running_restore(db, target.id) is not None:
         raise HTTPException(status_code=409, detail="该目标连接已有恢复在运行")
     record = RestoreRecord(backup_record_id=backup.id, target_connection_id=target.id,
                            status="running", started_at=utcnow())
-    db.add(record); db.commit(); db.refresh(record)
+    db.add(record)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="该目标连接已有恢复在运行")
+    db.refresh(record)
     try:
         arq = await _get_arq(request.app)
         await arq.enqueue_job("restore_job", backup.id, target.id, record.id)
@@ -67,7 +73,12 @@ def cancel_restore(record_id: int, db: Session = Depends(get_db), _=Depends(get_
     rec = db.get(RestoreRecord, record_id)
     if rec is None:
         raise HTTPException(status_code=404, detail="恢复任务不存在")
-    request_cancel(record_id, kind="restore")
+    if rec.status != "running":
+        raise HTTPException(status_code=409, detail="恢复任务已结束,无法取消")
+    try:
+        request_cancel(record_id, kind="restore")
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"任务队列不可用:{exc}")
     return {"ok": True}
 
 

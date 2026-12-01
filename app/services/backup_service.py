@@ -2,7 +2,6 @@ from __future__ import annotations
 import json
 import os
 import time
-from datetime import datetime
 from pathlib import Path
 
 from sqlalchemy.orm import Session
@@ -141,7 +140,14 @@ def run_backup(
 
         adapter = get_adapter(conn.type)
         reporter.report("dump")
-        effective_db = record.db_name if record.db_name is not None else conn.db_name
+        if conn.type == "mysql" and record.db_name is None and not conn.db_names:
+            effective_db = None
+        else:
+            effective_db = record.db_name if record.db_name is not None else conn.db_name
+        if conn.type == "sqlite":
+            from app.services.connection_service import _validate_sqlite_path
+
+            _validate_sqlite_path(effective_db)
         adapter.dump(_conn_info(conn, crypto, effective_db), str(raw_path), is_cancelled=reporter.is_cancelled)
 
         if _check_cancel():
@@ -192,26 +198,35 @@ def run_backup(
         return record
 
 def _run_backup_set(db: Session, crypto: Crypto, conn: DbConnection, record: BackupRecord,
-                    reporter, backup_dir: Path, names: list[str], now_fn=datetime.now) -> BackupRecord:
-    """备份集打包:dump_set → 校验和 → 终态。失败清理临时目录。"""
+                    reporter, backup_dir: Path, names: list[str], now_fn=utcnow) -> BackupRecord:
+    """备份集打包:dump_set → 校验和 → 终态。无论成败都清理临时目录。"""
     from app.services.backup_set import dump_set
 
     start = time.monotonic()
     set_dir = backup_dir / f".set-{record.id}"
+    final_name = f"{conn.type}_{conn.id}_{record.id}.set.tar.gz"
+    if conn.type == "mysql":
+        final_name = f"mysql_{conn.id}_{record.id}.set.sql.gz"
+    elif conn.type == "mongo":
+        final_name = f"mongo_{conn.id}_{record.id}.set.archive.gz"
+    final = backup_dir / final_name
+    out: Path | None = None
     try:
+        if reporter.is_cancelled():
+            raise BackupCancelled()
+        if conn.type == "sqlite":
+            from app.services.connection_service import _validate_sqlite_path
+
+            for n in names:
+                _validate_sqlite_path(n)
         info = _conn_info(conn, crypto)
         reporter.report("dump", ",".join(names))
-        suffix = {".tar.gz": ".tar.gz", ".sql.gz": ".sql.gz", ".archive.gz": ".archive.gz"}.get(
-            "", ".tar.gz")
-        final_name = f"{conn.type}_{conn.id}_{record.id}.set.tar.gz"
-        if conn.type == "mysql":
-            final_name = f"mysql_{conn.id}_{record.id}.set.sql.gz"
-        elif conn.type == "mongo":
-            final_name = f"mongo_{conn.id}_{record.id}.set.archive.gz"
-        out = dump_set(info, names, set_dir, final_name)
+        out = dump_set(info, names, set_dir, final_name, is_cancelled=reporter.is_cancelled)
+        if reporter.is_cancelled():
+            raise BackupCancelled()
         # 命名保持 set 语义:pg_x_1.set.tar.gz / mysql_x_2.set.sql.gz / mongo_x_3.set.archive.gz
-        final = backup_dir / out.name
-        os.replace(out, final)
+        if out.resolve() != final.resolve():
+            os.replace(out, final)
 
         reporter.report("compress")
         checksum = sha256_of_file(final)
@@ -224,8 +239,22 @@ def _run_backup_set(db: Session, crypto: Crypto, conn: DbConnection, record: Bac
         db.commit(); db.refresh(record)
         reporter.report("success")
         return record
+    except BackupCancelled:
+        if out is not None:
+            safe_remove(out)
+        safe_remove(final)
+        record.status = "cancelled"
+        record.finished_at = now_fn()
+        record.duration_ms = int((time.monotonic() - start) * 1000)
+        db.commit(); db.refresh(record)
+        reporter.report("cancelled")
+        log_terminal_state(db, level="warning", source="backup",
+                           message=f"{conn.name}(备份集:{','.join(names)}) 备份已取消")
+        return record
     except Exception as exc:
-        safe_remove(set_dir)
+        if out is not None:
+            safe_remove(out)
+        safe_remove(final)
         record.status = "failed"
         record.error = str(exc)
         record.finished_at = now_fn()
@@ -236,3 +265,5 @@ def _run_backup_set(db: Session, crypto: Crypto, conn: DbConnection, record: Bac
                            message=f"{conn.name}(备份集:{','.join(names)}) 备份失败",
                            context=str(exc))
         return record
+    finally:
+        safe_remove(set_dir)
